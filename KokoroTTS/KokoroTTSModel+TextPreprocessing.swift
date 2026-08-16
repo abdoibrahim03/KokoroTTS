@@ -3,235 +3,343 @@ import Foundation
 // MARK: - Text Preprocessing
 
 extension KokoroTTSModel {
-  /// Converts slashes between words to dashes for better speech flow.
-  /// For example: "and/or" becomes "and - or".
-  /// - Parameter text: The input text
-  /// - Returns: Text with word/word patterns converted to word - or
-  func convertSlashesToDashes(_ text: String) -> String {
-    // Replace slashes between word characters with " - "
-    let pattern = "(?<=\\p{L})/(?=\\p{L})"
-    guard let regex = try? NSRegularExpression(pattern: pattern) else {
-      return text
-    }
-    let range = NSRange(text.startIndex..., in: text)
-    return regex.stringByReplacingMatches(in: text, range: range, withTemplate: " - ")
+  struct SpeechChunk {
+    let text: String
+    let paragraphEnd: Bool
   }
 
-  /// Removes hyphens from compound words to improve speech synthesis.
-  /// For example, "time-delayed" becomes "time delayed".
-  /// - Parameter text: The input text
-  /// - Returns: Text with hyphens between words replaced by spaces
-  func removeHyphensFromCompoundWords(_ text: String) -> String {
-    // Replace hyphens between word characters with spaces
-    // This matches patterns like "word-word" but not standalone hyphens or dashes
-    let pattern = "(?<=\\p{L})-(?=\\p{L})"
-    guard let regex = try? NSRegularExpression(pattern: pattern) else {
-      return text
-    }
-    let range = NSRange(text.startIndex..., in: text)
-    return regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
-  }
+  // KokoroSwift has a 510-token ceiling. Keep the normal chunk size conservative,
+  // but use a smaller first chunk so selected-text speech begins quickly.
+  private static let maxChunkCharacterLength = 450
+  private static let fastStartCharacterLength = 300
 
-  /// Converts parenthetical phrases to use dashes for better speech flow.
-  /// For example: "interrelates (or not) as soon" becomes "interrelates - or not - as soon"
-  /// When at end of sentence: "interrelates (or not)." becomes "interrelates - or not."
-  /// - Parameter text: The input text
-  /// - Returns: Text with parentheticals converted to dashes
-  func convertParentheticalsToDashes(_ text: String) -> String {
+  private static let medicalReplacements: [(String, String)] = [
+    ("HbA1c", "hemoglobin A one C"),
+    ("A1c", "A one C"),
+    ("SpO2", "S P O two"),
+    ("PaO2", "P A O two"),
+    ("PaCO2", "P A C O two"),
+    ("FiO2", "F I O two"),
+    ("eGFR", "E G F R"),
+    ("ECG", "E C G"),
+    ("EKG", "E K G"),
+    ("EEG", "E E G"),
+    ("MRI", "M R I"),
+    ("CT", "C T"),
+    ("PET", "P E T"),
+    ("CBC", "C B C"),
+    ("CMP", "C M P"),
+    ("BMP", "B M P"),
+    ("CRP", "C R P"),
+    ("ESR", "E S R"),
+    ("TSH", "T S H"),
+    ("LDL", "L D L"),
+    ("HDL", "H D L"),
+    ("INR", "I N R"),
+    ("BUN", "B U N"),
+    ("COPD", "C O P D"),
+    ("ARDS", "A R D S"),
+    ("CHF", "C H F"),
+    ("CKD", "C K D"),
+    ("AKI", "A K I"),
+    ("DVT", "D V T"),
+    ("TIA", "T I A"),
+    ("CVA", "C V A"),
+    ("UTI", "U T I"),
+    ("ICU", "I C U"),
+    ("NICU", "N I C U"),
+    ("PICU", "P I C U"),
+    ("IV", "I V"),
+    ("IM", "I M"),
+    ("NPO", "N P O"),
+    ("PRN", "P R N"),
+    ("BID", "B I D"),
+    ("TID", "T I D"),
+    ("QID", "Q I D"),
+    ("SARS-CoV-2", "SARS CoV two")
+  ]
+
+  /// Fast local cleanup modeled on the user's Python Kokoro pipeline.
+  /// This does no network or audio work, so it adds negligible latency before synthesis.
+  func preprocessForSpeech(_ text: String) -> String {
     var result = text
+      .replacingOccurrences(of: "\u{FEFF}", with: "")
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
 
-    // Pattern matches (content) followed by optional punctuation
-    // Group 1: content inside parentheses
-    // Group 2: optional punctuation immediately after
-    // Group 3: what follows (space + word, or end)
-    let pattern = "\\(([^)]+)\\)([.,;:!?]?)(?=(\\s+\\w|\\s*$))"
-    guard let regex = try? NSRegularExpression(pattern: pattern) else {
-      return text
+    // Common HTML entities without pulling in a web/HTML parser.
+    let htmlEntities = [
+      "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
+      "&quot;": "\"", "&#39;": "'", "&apos;": "'"
+    ]
+    for (entity, decoded) in htmlEntities {
+      result = result.replacingOccurrences(of: entity, with: decoded)
     }
 
-    let range = NSRange(result.startIndex..., in: result)
-    let matches = regex.matches(in: result, range: range)
+    result = replacingRegex(result, pattern: "https?://\\S+|www\\.\\S+", with: " ", options: [.caseInsensitive])
+    result = replacingRegex(result, pattern: "\\[(?:\\s*\\d+\\s*[,;–—-]?\\s*)+\\]", with: " ")
+    result = replacingRegex(result, pattern: "\\[\\^[^\\]]+\\]", with: " ")
+    result = replacingRegex(result, pattern: "```.*?```", with: " ", options: [.dotMatchesLineSeparators])
 
-    // Process matches in reverse order to preserve indices
-    for match in matches.reversed() {
-      guard let contentRange = Range(match.range(at: 1), in: result),
-            let fullRange = Range(match.range, in: result) else {
-        continue
+    var cleanedLines: [String] = []
+    for rawLine in result.components(separatedBy: "\n") {
+      var line = replacingRegex(rawLine, pattern: "^\\s{0,3}#{1,6}\\s*", with: "")
+      line = replacingRegex(line, pattern: "^\\s*(?:[-*•]+|\\d+[.)])\\s+", with: "")
+      line = replacingRegex(line, pattern: "[*_`~]+", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+      if !line.isEmpty && line.range(of: "\\w", options: .regularExpression) == nil {
+        line = ""
       }
 
-      let content = String(result[contentRange])
-      let punctuation = match.range(at: 2).length > 0
-        ? String(result[Range(match.range(at: 2), in: result)!])
-        : ""
+      let wordCount = line.split(whereSeparator: { $0.isWhitespace }).count
+      if !line.isEmpty,
+         wordCount <= 12,
+         let last = line.last,
+         !".!?:;".contains(last) {
+        line += "."
+      }
+      cleanedLines.append(line)
+    }
+    result = cleanedLines.joined(separator: "\n")
 
-      // Check what follows to decide on trailing dash
-      let followedByMoreText = match.range(at: 3).length > 0 &&
-        Range(match.range(at: 3), in: result).map { !result[$0].trimmingCharacters(in: .whitespaces).isEmpty } ?? false
+    result = result
+      .replacingOccurrences(of: "’", with: "'")
+      .replacingOccurrences(of: "‘", with: "'")
+      .replacingOccurrences(of: "“", with: "\"")
+      .replacingOccurrences(of: "”", with: "\"")
+      .replacingOccurrences(of: "…", with: "...")
 
-      let replacement: String
-      if punctuation.isEmpty && followedByMoreText {
-        // Middle of sentence: "word (content) word" → "word - content - word"
-        replacement = "- \(content) -"
+    result = replacingRegex(result, pattern: "(?<=\\d)\\s*[–—-]\\s*(?=\\d)", with: " to ")
+    result = replacingRegex(result, pattern: "(\\d+(?:\\.\\d+)?)\\s*%", with: "$1 percent")
+    result = replacingRegex(result, pattern: "(\\d+(?:\\.\\d+)?)\\s*°\\s*C\\b", with: "$1 degrees Celsius", options: [.caseInsensitive])
+    result = replacingRegex(result, pattern: "(\\d+(?:\\.\\d+)?)\\s*°\\s*F\\b", with: "$1 degrees Fahrenheit", options: [.caseInsensitive])
+    result = replacingRegex(result, pattern: "(?<=\\w)\\s*&\\s*(?=\\w)", with: " and ")
+
+    let compoundUnits: [(String, String)] = [
+      ("\\bmg\\s*/\\s*dL\\b", "milligrams per deciliter"),
+      ("\\bmmol\\s*/\\s*L\\b", "millimoles per liter"),
+      ("\\bmEq\\s*/\\s*L\\b", "milliequivalents per liter"),
+      ("\\bmcg\\s*/\\s*mL\\b", "micrograms per milliliter"),
+      ("\\bmg\\s*/\\s*mL\\b", "milligrams per milliliter"),
+      ("\\bunits?\\s*/\\s*(?:mL|ml)\\b", "units per milliliter"),
+      ("\\bmm\\s*Hg\\b", "millimeters of mercury")
+    ]
+    for (pattern, spoken) in compoundUnits {
+      result = replacingRegex(result, pattern: pattern, with: spoken, options: [.caseInsensitive])
+    }
+
+    for (original, spoken) in Self.medicalReplacements.sorted(by: { $0.0.count > $1.0.count }) {
+      result = replaceCompleteTerm(result, original: original, spoken: spoken)
+    }
+
+    let numericUnits: [(String, String)] = [
+      ("(\\b\\d+(?:\\.\\d+)?)\\s*(?:mcg|µg|μg)\\b", "micrograms"),
+      ("(\\b\\d+(?:\\.\\d+)?)\\s*mg\\b", "milligrams"),
+      ("(\\b\\d+(?:\\.\\d+)?)\\s*kg\\b", "kilograms"),
+      ("(\\b\\d+(?:\\.\\d+)?)\\s*mL\\b", "milliliters"),
+      ("(\\b\\d+(?:\\.\\d+)?)\\s*cm\\b", "centimeters"),
+      ("(\\b\\d+(?:\\.\\d+)?)\\s*bpm\\b", "beats per minute"),
+      ("(\\b\\d+(?:\\.\\d+)?)\\s*IU\\b", "international units")
+    ]
+    for (pattern, spoken) in numericUnits {
+      result = replacingRegex(result, pattern: pattern, with: "$1 \(spoken)", options: [.caseInsensitive])
+    }
+
+    // Collapse wrapped lines within a paragraph while preserving blank-line paragraph boundaries.
+    var paragraphs: [String] = []
+    var currentLines: [String] = []
+
+    func flushParagraph() {
+      guard !currentLines.isEmpty else { return }
+      var paragraph = currentLines.joined(separator: " ")
+      paragraph = replacingRegex(paragraph, pattern: "[ \\t]+", with: " ")
+      paragraph = replacingRegex(paragraph, pattern: "\\s+([,.;:!?])", with: "$1")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if !paragraph.isEmpty {
+        paragraphs.append(paragraph)
+      }
+      currentLines.removeAll(keepingCapacity: true)
+    }
+
+    for rawLine in result.components(separatedBy: "\n") {
+      let line = replacingRegex(rawLine, pattern: "[ \\t]+", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.isEmpty {
+        flushParagraph()
       } else {
-        // End of clause/sentence: "word (content)." → "word - content."
-        replacement = "- \(content)\(punctuation)"
+        currentLines.append(line)
+      }
+    }
+    flushParagraph()
+
+    return paragraphs.joined(separator: "\n\n")
+  }
+
+  /// Paragraph-aware chunks. The first chunk is deliberately smaller for low-latency
+  /// selected-text reading; later chunks are packed closer to the model-safe limit.
+  func splitIntoSpeechChunks(_ text: String) -> [SpeechChunk] {
+    let paragraphs = text.components(separatedBy: "\n\n")
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+
+    var result: [SpeechChunk] = []
+    var hasEmittedChunk = false
+
+    for paragraph in paragraphs {
+      let sentences = splitSentences(paragraph)
+      var pieces: [String] = []
+
+      for sentence in sentences {
+        if sentence.count > Self.maxChunkCharacterLength {
+          pieces.append(contentsOf: splitLongSentence(sentence, maxLength: Self.maxChunkCharacterLength))
+        } else {
+          pieces.append(sentence)
+        }
       }
 
-      result.replaceSubrange(fullRange, with: replacement)
+      // Only the very first synthesis is capped more tightly. This makes the app begin
+      // speaking quickly while all later synthesis uses larger, smoother chunks.
+      if !hasEmittedChunk,
+         let first = pieces.first,
+         first.count > Self.fastStartCharacterLength {
+        let firstParts = splitLongSentence(first, maxLength: Self.fastStartCharacterLength)
+        pieces.removeFirst()
+        pieces.insert(contentsOf: firstParts, at: 0)
+      }
+
+      var localChunks: [String] = []
+      var current = ""
+
+      for piece in pieces {
+        let limit = (!hasEmittedChunk && localChunks.isEmpty && current.isEmpty)
+          ? Self.fastStartCharacterLength
+          : Self.maxChunkCharacterLength
+        let candidate = current.isEmpty ? piece : current + " " + piece
+
+        if !current.isEmpty && candidate.count > limit {
+          localChunks.append(finishChunk(current))
+          hasEmittedChunk = true
+          current = piece
+        } else {
+          current = candidate
+        }
+      }
+
+      if !current.isEmpty {
+        localChunks.append(finishChunk(current))
+        hasEmittedChunk = true
+      }
+
+      for (index, chunk) in localChunks.enumerated() {
+        result.append(SpeechChunk(text: chunk, paragraphEnd: index == localChunks.count - 1))
+      }
     }
 
+    if result.isEmpty {
+      let fallback = finishChunk(text.replacingOccurrences(of: "\n", with: " "))
+      return fallback.isEmpty ? [] : [SpeechChunk(text: fallback, paragraphEnd: true)]
+    }
     return result
   }
 
-  /// Approximate max character length for a chunk, used as a heuristic to avoid exceeding the
-  /// model's 510-token limit. Each text character typically expands to 2-4 phoneme tokens,
-  /// so 450 characters is a conservative estimate that leaves room for expansion.
-  private static let maxChunkCharacterLength = 450
-
-  /// Splits text into chunks of sentences for processing within token limits.
-  /// Also splits on headlines (lines followed by empty lines).
-  /// Long sentences that might exceed model token limits are further split at clause boundaries.
-  /// - Parameters:
-  ///   - text: The text to split
-  ///   - sentencesPerChunk: Maximum number of sentences per chunk
-  /// - Returns: Array of text chunks
+  /// Compatibility wrapper for existing callers/tests.
   func splitIntoChunks(_ text: String, sentencesPerChunk: Int = 2) -> [String] {
-    // First, split on headlines (line followed by empty line)
-    // This regex matches: non-empty line, then one or more empty lines
-    let paragraphs = text.components(separatedBy: .newlines)
-
-    var sections: [String] = []
-    var currentSection: [String] = []
-    var previousLineEmpty = false
-
-    for line in paragraphs {
-      let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-
-      if trimmedLine.isEmpty {
-        // Empty line - if we have content, check if previous was a headline
-        if !currentSection.isEmpty {
-          // If we only have one line before empty line, it's likely a headline - make it its own chunk
-          if currentSection.count == 1 && !previousLineEmpty {
-            sections.append(currentSection[0])
-            currentSection = []
-          }
-        }
-        previousLineEmpty = true
-      } else {
-        // Non-empty line
-        if previousLineEmpty && !currentSection.isEmpty {
-          // We had content, then empty line(s), now new content - start new section
-          sections.append(currentSection.joined(separator: " "))
-          currentSection = []
-        }
-        currentSection.append(trimmedLine)
-        previousLineEmpty = false
-      }
-    }
-
-    // Add remaining content
-    if !currentSection.isEmpty {
-      sections.append(currentSection.joined(separator: " "))
-    }
-
-    // Now split each section into sentences and group into chunks
-    var chunks: [String] = []
-
-    for section in sections {
-      // Split on sentence-ending punctuation while keeping the punctuation
-      // Also handles sentences ending with ." or ." (period inside quotes)
-      let pattern = "(?<=[.!?][\"\u{201C}\u{201D}]?)\\s+"
-      let regex = try! NSRegularExpression(pattern: pattern)
-      let range = NSRange(section.startIndex..., in: section)
-
-      var sentences: [String] = []
-      var lastEnd = section.startIndex
-
-      regex.enumerateMatches(in: section, range: range) { match, _, _ in
-        if let match = match {
-          let matchRange = Range(match.range, in: section)!
-          let sentence = String(section[lastEnd..<matchRange.lowerBound])
-          let trimmed = sentence.trimmingCharacters(in: .whitespaces)
-          if !trimmed.isEmpty {
-            sentences.append(trimmed)
-          }
-          lastEnd = matchRange.upperBound
-        }
-      }
-
-      // Add any remaining text as the last sentence
-      let remaining = String(section[lastEnd...]).trimmingCharacters(in: .whitespaces)
-      if !remaining.isEmpty {
-        sentences.append(remaining)
-      }
-
-      // Group sentences into chunks, ensuring no chunk exceeds the character limit
-      for i in stride(from: 0, to: sentences.count, by: sentencesPerChunk) {
-        let end = min(i + sentencesPerChunk, sentences.count)
-        let chunk = sentences[i..<end].joined(separator: " ")
-        if !chunk.isEmpty {
-          if chunk.count > Self.maxChunkCharacterLength {
-            // Chunk is too long — split individual sentences at clause boundaries
-            for j in i..<end {
-              let subChunks = splitLongSentence(sentences[j])
-              chunks.append(contentsOf: subChunks)
-            }
-          } else {
-            chunks.append(chunk)
-          }
-        }
-      }
-    }
-
-    return chunks.isEmpty ? [text.replacingOccurrences(of: "\n", with: " ")] : chunks
+    splitIntoSpeechChunks(text).map(\.text)
   }
 
-  /// Splits a long sentence at clause boundaries to keep it within token limits.
-  /// Tries splitting at semicolons first, then commas, then mid-point whitespace as a last resort.
-  /// - Parameter sentence: A single sentence that may be too long
-  /// - Returns: Array of sub-chunks, each ideally under the character limit
+  /// Public fallback used when Kokoro still reports too many tokens.
   func splitLongSentence(_ sentence: String) -> [String] {
-    let maxLen = Self.maxChunkCharacterLength
-    if sentence.count <= maxLen {
-      return [sentence]
+    splitLongSentence(sentence, maxLength: Self.maxChunkCharacterLength)
+  }
+
+  private func splitLongSentence(_ sentence: String, maxLength: Int) -> [String] {
+    let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.count <= maxLength {
+      return [trimmed]
     }
 
-    // Try splitting at clause boundaries: semicolons, then commas/colons, then conjunctions
     let clauseDelimiters = [
-      "(?<=;)\\s+",                    // after semicolons
-      "(?<=,)\\s+",                    // after commas
-      "(?<=:)\\s+",                    // after colons
-      "\\s+(?=\\b(?:and|but|or|yet|so|which|that|because|although|while|when|where|if)\\b)"  // before conjunctions
+      "(?<=;)\\s+",
+      "(?<=,)\\s+",
+      "(?<=:)\\s+",
+      "\\s+(?=\\b(?:and|but|or|yet|so|which|that|because|although|while|when|where|if)\\b)"
     ]
 
     for pattern in clauseDelimiters {
-      let parts = splitByPattern(sentence, pattern: pattern)
+      let parts = splitByPattern(trimmed, pattern: pattern)
       if parts.count > 1 {
-        // Recombine parts into sub-chunks that fit under the limit
-        let subChunks = recombineParts(parts, maxLength: maxLen)
-        // Recursively split any sub-chunks that are still too long
-        return subChunks.flatMap { splitLongSentence($0) }
+        let recombined = recombineParts(parts, maxLength: maxLength)
+        return recombined.flatMap { part in
+          part.count > maxLength ? splitLongSentence(part, maxLength: maxLength) : [part]
+        }
       }
     }
 
-    // Last resort: split at the nearest whitespace to the midpoint
-    let mid = sentence.index(sentence.startIndex, offsetBy: sentence.count / 2)
-    // Search for whitespace around the midpoint
-    if let spaceRange = sentence.rangeOfCharacter(from: .whitespaces, range: mid..<sentence.endIndex) ??
-       sentence.rangeOfCharacter(from: .whitespaces, options: .backwards, range: sentence.startIndex..<mid) {
-      let first = String(sentence[sentence.startIndex..<spaceRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-      let second = String(sentence[spaceRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-      var result: [String] = []
-      if !first.isEmpty { result.append(contentsOf: splitLongSentence(first)) }
-      if !second.isEmpty { result.append(contentsOf: splitLongSentence(second)) }
-      return result
+    let midpoint = trimmed.index(trimmed.startIndex, offsetBy: trimmed.count / 2)
+    if let whitespace = trimmed.rangeOfCharacter(from: .whitespaces, range: midpoint..<trimmed.endIndex)
+      ?? trimmed.rangeOfCharacter(from: .whitespaces, options: .backwards, range: trimmed.startIndex..<midpoint) {
+      let first = String(trimmed[..<whitespace.lowerBound]).trimmingCharacters(in: .whitespaces)
+      let second = String(trimmed[whitespace.upperBound...]).trimmingCharacters(in: .whitespaces)
+      var split: [String] = []
+      if !first.isEmpty { split.append(contentsOf: splitLongSentence(first, maxLength: maxLength)) }
+      if !second.isEmpty { split.append(contentsOf: splitLongSentence(second, maxLength: maxLength)) }
+      return split
     }
 
-    // Absolutely no split point found — return as-is (will be attempted by the engine)
-    return [sentence]
+    return [trimmed]
   }
 
-  /// Splits text using a regex pattern.
+  // Kept for source compatibility, but the main speech path now uses preprocessForSpeech()
+  // rather than rewriting general punctuation into dashes.
+  func convertSlashesToDashes(_ text: String) -> String {
+    replacingRegex(text, pattern: "(?<=\\p{L})/(?=\\p{L})", with: " - ")
+  }
+
+  func removeHyphensFromCompoundWords(_ text: String) -> String {
+    replacingRegex(text, pattern: "(?<=\\p{L})-(?=\\p{L})", with: " ")
+  }
+
+  func convertParentheticalsToDashes(_ text: String) -> String {
+    replacingRegex(text, pattern: "\\(([^)]+)\\)", with: "- $1 -")
+  }
+
+  private func splitSentences(_ paragraph: String) -> [String] {
+    let pattern = "(?<=[.!?])\\s+(?=[A-Z0-9\\\"'(])"
+    guard let regex = try? NSRegularExpression(pattern: pattern) else {
+      return [paragraph]
+    }
+
+    let range = NSRange(paragraph.startIndex..., in: paragraph)
+    var sentences: [String] = []
+    var lastEnd = paragraph.startIndex
+
+    regex.enumerateMatches(in: paragraph, range: range) { match, _, _ in
+      guard let match, let matchRange = Range(match.range, in: paragraph) else { return }
+      let sentence = String(paragraph[lastEnd..<matchRange.lowerBound])
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if !sentence.isEmpty { sentences.append(sentence) }
+      lastEnd = matchRange.upperBound
+    }
+
+    let remaining = String(paragraph[lastEnd...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !remaining.isEmpty { sentences.append(remaining) }
+    return sentences.isEmpty ? [paragraph] : sentences
+  }
+
+  private func finishChunk(_ text: String) -> String {
+    var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let last = result.last else { return result }
+    if !".!?".contains(last) {
+      if ",;:".contains(last) {
+        result.removeLast()
+        result = result.trimmingCharacters(in: .whitespaces)
+      }
+      result += "."
+    }
+    return result
+  }
+
   private func splitByPattern(_ text: String, pattern: String) -> [String] {
     guard let regex = try? NSRegularExpression(pattern: pattern) else { return [text] }
     let range = NSRange(text.startIndex..., in: text)
@@ -239,38 +347,54 @@ extension KokoroTTSModel {
     var lastEnd = text.startIndex
 
     regex.enumerateMatches(in: text, range: range) { match, _, _ in
-      if let match = match, let matchRange = Range(match.range, in: text) {
-        let part = String(text[lastEnd..<matchRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-        if !part.isEmpty {
-          parts.append(part)
-        }
-        lastEnd = matchRange.upperBound
-      }
+      guard let match, let matchRange = Range(match.range, in: text) else { return }
+      let part = String(text[lastEnd..<matchRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+      if !part.isEmpty { parts.append(part) }
+      lastEnd = matchRange.upperBound
     }
 
     let remaining = String(text[lastEnd...]).trimmingCharacters(in: .whitespaces)
-    if !remaining.isEmpty {
-      parts.append(remaining)
-    }
+    if !remaining.isEmpty { parts.append(remaining) }
     return parts
   }
 
-  /// Recombines small parts into chunks that fit under a maximum length.
   private func recombineParts(_ parts: [String], maxLength: Int) -> [String] {
     var chunks: [String] = []
     var current = ""
     for part in parts {
-      let combined = current.isEmpty ? part : current + " " + part
-      if combined.count > maxLength && !current.isEmpty {
+      let candidate = current.isEmpty ? part : current + " " + part
+      if candidate.count > maxLength && !current.isEmpty {
         chunks.append(current)
         current = part
       } else {
-        current = combined
+        current = candidate
       }
     }
-    if !current.isEmpty {
-      chunks.append(current)
-    }
+    if !current.isEmpty { chunks.append(current) }
     return chunks
+  }
+
+  private func replaceCompleteTerm(_ text: String, original: String, spoken: String) -> String {
+    var pattern = NSRegularExpression.escapedPattern(for: original)
+    if let first = original.first, first.isLetter || first.isNumber {
+      pattern = "(?<!\\w)" + pattern
+    }
+    if let last = original.last, last.isLetter || last.isNumber {
+      pattern += "(?!\\w)"
+    }
+    return replacingRegex(text, pattern: pattern, with: spoken, options: [.caseInsensitive])
+  }
+
+  private func replacingRegex(
+    _ text: String,
+    pattern: String,
+    with replacement: String,
+    options: NSRegularExpression.Options = []
+  ) -> String {
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else {
+      return text
+    }
+    let range = NSRange(text.startIndex..., in: text)
+    return regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
   }
 }
