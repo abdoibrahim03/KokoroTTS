@@ -1,0 +1,49 @@
+name: Build Custom KokoroTTS
+
+on:
+  push:
+    branches:
+      - agent/fix-paragraph-start-audio
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Checkout LFS objects
+        run: git lfs pull
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
+
+      - name: Build application
+        run: |
+          xcodebuild -project KokoroTTS.xcodeproj \
+            -scheme KokoroTTS \
+            -configuration Release \
+            -derivedDataPath build \
+            -destination 'platform=macOS,arch=arm64' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package application
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/Build/Products/Release/KokoroTTS.app \
+            KokoroTTS-M2.zip
+
+      - name: Upload M2 build
+        uses: actions/upload-artifact@v4
+        with:
+          name: KokoroTTS-M2
+          path: KokoroTTS-M2.zip
+          if-no-files-found: error
