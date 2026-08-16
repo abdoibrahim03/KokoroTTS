@@ -55,7 +55,7 @@ final class KokoroTTSModel: ObservableObject {
   }
 
   /// Speech speed multiplier (0.5 = half speed, 1.0 = normal, 2.0 = double speed)
-  @Published var speechSpeed: Float = 1.0 {
+  @Published var speechSpeed: Float = 1.05 {
     didSet {
       UserDefaults.standard.set(speechSpeed, forKey: Self.speechSpeedKey)
     }
@@ -250,13 +250,17 @@ final class KokoroTTSModel: ObservableObject {
 
         print("Processing chunk \(index + 1)/\(chunks.count): \"\(chunk.prefix(50))...\"")
 
+        // A tiny punctuation pre-roll gives Kokoro context before the first real word.
+        // This helps avoid a weak/whispered onset at the start of independently generated chunks.
+        let synthesisText = ". " + chunk
+
         // Generate audio, re-splitting if the chunk exceeds the token limit
         let result: ([Float], [MToken]?)
         do {
           result = try self.kokoroTTSEngine.generateAudio(
             voice: voice,
             language: language,
-            text: chunk,
+            text: synthesisText,
             speed: speed
           )
         } catch KokoroTTS.KokoroTTSError.tooManyTokens {
@@ -272,7 +276,7 @@ final class KokoroTTSModel: ObservableObject {
               let (subAudio, subTokens) = try self.kokoroTTSEngine.generateAudio(
                 voice: voice,
                 language: language,
-                text: subChunk,
+                text: ". " + subChunk,
                 speed: speed
               )
               combinedAudio.append(contentsOf: subAudio)
